@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <meta charset="UTF-8">
+  <!DOCTYPE html>
+  <html lang="en">
+
+  <head>
+    <meta charset="UTF-8">
+    <title>Widget Utility</title>
+    <style>
+      body {
+        font-family: sans-serif;
+        margin: 2em;
+      }
+
+      .row {
+        display: flex;
+        align-items: center;
+        margin-bottom: 0.5em;
+      }
+
+      .circle {
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        display: inline-block;
+        margin-right: 8px;
+        border: 1px solid #888;
+        position: relative;
+      }
+
+      .circle[title] {
+        cursor: pointer;
+      }
+
+      .edit-btn {
+        background: none;
+        border: none;
+        cursor: pointer;
+        margin-left: 10px;
+      }
+
+      .edit-btn svg {
+        width: 18px;
+        height: 18px;
+        fill: #555;
+      }
+
+      .url-list {
+        margin: 1em 0;
+      }
+
+      .url-item {
+        display: flex;
+        align-items: center;
+        margin-bottom: 0.5em;
+      }
+
+      .remove-btn {
+        background: none;
+        border: none;
+        color: #c00;
+        font-size: 1.2em;
+        cursor: pointer;
+        margin-left: 8px;
+      }
+
+      .add-row {
+        display: flex;
+        align-items: center;
+        margin-top: 1em;
+      }
+
+      .add-row input {
+        flex: 1;
+        padding: 0.3em;
+        margin-right: 0.5em;
+      }
+
+      .add-row button {
+        padding: 0.3em 1em;
+      }
+
+      .panel {
+        border: 1px solid #ccc;
+        border-radius: 6px;
+        padding: 1em;
+        background: #f9f9f9;
+        max-width: 400px;
+      }
+    </style>
+  </head>
+
+<body>
+  <div id="app"></div>
+  <script>
+
+    let state = { edit: false, advanced: false, advancedUrl: null, urls: [], status: [], customJS: '', urlScripts: {}, windowWidth: 800, windowHeight: 600 };
+
+    const API_BASE = 'http://127.0.0.1:41337';
+
+    async function fetchSettings() {
+      // For now, fetch urls and customJS from /api/urls, but later can be a dedicated endpoint
+      const res = await fetch(API_BASE + '/api/urls');
+      const data = await res.json();
+      state.urls = data.urls;
+      // Try to fetch customJS if available (future-proof)
+      if (data.custom_js !== undefined) state.customJS = data.custom_js;
+      if (data.url_scripts !== undefined) state.urlScripts = data.url_scripts;
+    }
+    async function fetchUrls() {
+      await fetchSettings();
+    }
+    async function fetchStatus() {
+      // Run status checks in browser using JS from backend
+      state.status = await checkAllUrlsStatus();
+    }
+
+    function proxyFetch(url, options = {}) {
+      // Just proxy the fetch, do NOT parse it as JSON
+      return fetch(API_BASE + `/api/proxy?url=${encodeURIComponent(url)}`, options);
+    }
+
+    async function checkAllUrlsStatus() {
+      const results = [];
+
+      for (const url of state.urls) {
+        let js = state.urlScripts && state.urlScripts[url] ? state.urlScripts[url] : state.customJS;
+        let online = false;
+
+        console.log("----");
+        console.log("Checking URL:", url);
+        console.log("External JS snippet:", js);
+
+        if (js && js.trim()) {
+          try {
+            const asyncWrapper = `
+          "use strict";
+          let result;
+          ${js}
+          if (typeof check !== "function") {
+            console.warn("No 'check' function defined in JS for", url);
+            return false;
+          }
+          try {
+            result = await check(url);
+          } catch (err) {
+            console.error("Error inside check() for", url, err);
+            return false;
+          }
+          return result;
+        `;
+
+            console.log("Final wrapper code:\n", asyncWrapper);
+
+            // Construct a new async function
+            const fn = new Function(
+              "url",
+              "fetch",
+              `return (async () => { ${asyncWrapper} })();`
+            );
+
+            online = !!(await fn(url, proxyFetch));
+          } catch (e) {
+            console.error("Wrapper execution error for", url, e);
+            online = false;
+          }
+        } else {
+          // fallback fetch
+          try {
+            console.log("No custom JS. Fetching HEAD of", url);
+            const resp = await fetch(url, { method: "HEAD", mode: "no-cors" });
+            online = resp && (resp.ok || resp.type === "opaque");
+          } catch (e) {
+            console.error("HEAD fetch error for", url, e);
+            online = false;
+          }
+        }
+
+        console.log("Final result for", url, "=>", online);
+        results.push({ url, online });
+      }
+
+      return results;
+    }
+
+    async function addUrl(url) {
+      await fetch(API_BASE + '/api/urls', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
+      await refresh();
+    }
+    async function removeUrl(url) {
+      await fetch(API_BASE + '/api/urls', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
+      await refresh();
+    }
+    async function refresh() {
+      await fetchUrls();
+      await fetchStatus();
+      render();
+    }
+
+    async function saveCustomJS(js) {
+      state.customJS = js;
+      await fetch(API_BASE + '/api/save_script', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ script: js, global: true })
+      });
+    }
+
+    async function saveUrlScript(url, js) {
+      state.urlScripts[url] = js;
+      await fetch(API_BASE + '/api/save_script', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, script: js })
+      });
+    }
+    function render() {
+      const app = document.getElementById('app');
+      if (state.advancedUrl) {
+        // Per-URL advanced script editor
+        const url = state.advancedUrl;
+        app.innerHTML = `<div class="panel">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <div><b>Advanced for:</b> <span style="font-size:0.9em;">${url}</span></div>
+              <button class="edit-btn" title="Done" onclick="state.advancedUrl=null;refresh()">
+                <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+              </button>
+            </div>
+            <div style="margin:1em 0;">
+              <label><b>Custom JS for this URL:</b></label><br>
+              <textarea id="urlScript" style="width:100%;height:100px;">${state.urlScripts && state.urlScripts[url] ? state.urlScripts[url] : 'function check(url) { /* return true/false */ }'}</textarea>
+              <button style="margin-top:0.5em;" onclick="saveUrlScript('${url}', document.getElementById('urlScript').value)">Save</button>
+            </div>
+          </div>`;
+      } else if (state.advanced) {
+        // Global advanced settings UI
+        app.innerHTML = `<div class="panel">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <div><b>Advanced Settings</b></div>
+              <button class="edit-btn" title="Done" onclick="state.advanced=false;refresh()">
+                <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+              </button>
+            </div>
+            <div style="margin:1em 0;">
+              <label><b>Custom JS function for status check (global):</b></label><br>
+              <textarea id="customJS" style="width:100%;height:100px;">${state.customJS || 'function check(url) { /* return true/false */ }'}</textarea>
+              <button style="margin-top:0.5em;" onclick="saveCustomJS(document.getElementById('customJS').value)">Save</button>
+            </div>
+          </div>`;
+      } else if (!state.edit) {
+        // State a: Display indicators and edit button only
+        app.innerHTML = `<div class="panel">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <div><b>URL Status</b></div>
+              <span>
+                <button class="edit-btn" title="Edit URLs" onclick="state.edit=true;render()">
+                  <svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75l11.06-11.06-3.75-3.75L3 17.25zm14.71-9.04a1.003 1.003 0 0 0 0-1.42l-2.5-2.5a1.003 1.003 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
+                </button>
+              </span>
+            </div>
+            <div style="margin-top:1em;">
+              ${state.status.map(s => `<span class="circle" style="background:${s.online ? '#0c0' : '#c00'}" title="${s.url}"></span>`).join(' ')}
+            </div>
+          </div>`;
+      } else {
+        // State b: Edit mode
+        app.innerHTML = `<div class="panel">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <div><b>Edit URLs</b></div>
+              <button class="edit-btn" title="Done" onclick="state.edit=false;refresh()">
+                <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+              </button>
+            </div>
+            <div class="url-list">
+              ${state.urls.map(url => `<div class="url-item"><span>${url}</span><button class="edit-btn" title="Advanced" onclick="state.advancedUrl='${url}';render()">
+                <svg viewBox="0 0 24 24" style="vertical-align:middle;"><path d="M12 8c-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4-1.79-4-4-4zm0-6C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/></svg></button><button class="remove-btn" title="Remove" onclick="removeUrl('${url.replace(/'/g, '\'')}')">&times;</button></div>`).join('')}
+            </div>
+            <form class="add-row" onsubmit="event.preventDefault();addUrl(this.url.value);this.url.value='';">
+              <input name="url" type="text" placeholder="Add URL (https://...)" required pattern="https?://.+">
+              <button type="submit">Add</button>
+            </form>
+          </div>`;
+      }
+    }
+    window.removeUrl = removeUrl;
+    window.addUrl = addUrl;
+    window.state = state;
+    window.render = render;
+    window.saveCustomJS = saveCustomJS;
+
+    // Window size save/restore logic
+    function saveWindowSize() {
+      if (window.chrome && window.chrome.webview && window.innerWidth && window.innerHeight) {
+        window.chrome.webview.postMessage({ type: 'saveWindowSize', width: window.innerWidth, height: window.innerHeight });
+      } else if (window.external && window.external.invoke) {
+        window.external.invoke(JSON.stringify({ type: 'saveWindowSize', width: window.innerWidth, height: window.innerHeight }));
+      }
+    }
+    window.addEventListener('resize', saveWindowSize);
+    window.addEventListener('beforeunload', saveWindowSize);
+
+    refresh();
+  </script>
+</body>
+
+</html>
